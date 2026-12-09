@@ -7,6 +7,7 @@ Only MASKED data is ever passed to a provider.
 """
 import json
 import logging
+import math
 
 import httpx
 
@@ -53,6 +54,33 @@ class RuleBasedProvider:
         )
 
 
+def validate_classification(data) -> dict:
+    """Check an LLM classification reply and normalise it. Raises ValueError if unusable.
+
+    LLM output is untrusted: it may be a list, miss keys, or have odd types.
+    Anything that isn't a clean {category, action, confidence} is rejected so the
+    caller falls back to the rules.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("classification is not a JSON object")
+    category, action = data.get("category"), data.get("action")
+    if not isinstance(category, str) or not category.strip():
+        raise ValueError("missing or empty 'category'")
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError("missing or empty 'action'")
+    confidence = data.get("confidence", 0.5)
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise ValueError("'confidence' is not a number")
+    if not math.isfinite(confidence):
+        raise ValueError("'confidence' is not finite")
+    # Normalise category into a safe slug (it's used in metrics keys and the DB).
+    slug = "".join(ch if ch.isalnum() else "_" for ch in category.strip().lower())[:50].strip("_")
+    if not slug:
+        raise ValueError("'category' has no usable characters")
+    return {"category": slug, "action": action.strip()[:500],
+            "confidence": max(0.0, min(1.0, float(confidence)))}
+
+
 class OpenAICompatibleProvider:
     """Works with any OpenAI-compatible /chat/completions endpoint (OpenAI, Azure, local vLLM...)."""
     name = "llm"
@@ -75,8 +103,8 @@ class OpenAICompatibleProvider:
         prompt = ("Classify this insurance claim denial. Reply ONLY with JSON keys "
                   "category, action, confidence (0-1).\n" + json.dumps(masked))
         try:
-            return json.loads(self._chat(prompt))
-        except Exception as e:  # network error, bad JSON... never crash the pipeline
+            return validate_classification(json.loads(self._chat(prompt)))
+        except Exception as e:  # network error, bad JSON, missing keys... never crash the pipeline
             log.warning("LLM classify failed, using rules: %s", type(e).__name__)
             return self.fallback.classify(masked)
 
@@ -84,7 +112,10 @@ class OpenAICompatibleProvider:
         prompt = ("Draft a concise, professional appeal letter. Keep placeholder tokens "
                   f"in square brackets exactly as-is. Category: {category}\n" + json.dumps(masked))
         try:
-            return self._chat(prompt)
+            letter = self._chat(prompt)
+            if not isinstance(letter, str) or not letter.strip():
+                raise ValueError("empty letter")
+            return letter
         except Exception as e:
             log.warning("LLM draft failed, using rules: %s", type(e).__name__)
             return self.fallback.draft_appeal(masked, category)

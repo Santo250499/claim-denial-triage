@@ -104,3 +104,57 @@ def test_web_ui_is_served():
 def test_cors_origins_parsing(monkeypatch):
     monkeypatch.setattr(config, "CORS_ORIGINS", "https://a.example, https://b.example,")
     assert config.cors_origins() == ["https://a.example", "https://b.example"]
+
+
+# ---- LLM output validation (bad replies must fall back, never crash) ----
+import pytest
+
+
+@pytest.mark.parametrize("reply", [
+    '{"action":"x","confidence":0.8}',                 # missing category
+    '{"category":"medical_necessity","confidence":1}',  # missing action
+    '["medical_necessity"]',                           # not an object
+    '{"category":"","action":"x"}',                    # empty category
+    '{"category":"x","action":"y","confidence":"high"}',  # non-numeric confidence
+    'not json at all',
+])
+def test_bad_llm_classification_falls_back_to_rules(monkeypatch, reply):
+    monkeypatch.setattr(config, "LLM_API_KEY", "fake")
+    monkeypatch.setattr(classifier.OpenAICompatibleProvider, "_chat", lambda self, p: reply)
+    r = client.post("/webhook/denial", json=SAMPLE, headers=H)
+    assert r.status_code == 200
+    assert r.json()["category"] == "medical_necessity"  # rules result for CARC 50
+
+
+def test_llm_classification_is_normalised():
+    out = classifier.validate_classification(
+        {"category": "Medical Necessity!", "action": " appeal ", "confidence": 7})
+    assert out == {"category": "medical_necessity", "action": "appeal", "confidence": 1.0}
+
+
+def test_empty_llm_letter_falls_back_to_rules(monkeypatch):
+    monkeypatch.setattr(config, "LLM_API_KEY", "fake")
+    monkeypatch.setattr(classifier.OpenAICompatibleProvider, "_chat", lambda self, p: "   ")
+    letter = classifier.OpenAICompatibleProvider().draft_appeal(
+        mask_record(SAMPLE)[0], "medical_necessity")
+    assert "Appeals Department" in letter
+
+
+# ---- masking key ----
+from app.masking import load_secret
+
+
+def test_secret_from_env_is_used():
+    assert load_secret({"TOKEN_SECRET": "x" * 32}) == b"x" * 32
+
+
+def test_production_refuses_missing_or_short_secret():
+    with pytest.raises(RuntimeError):
+        load_secret({"TRIAGE_ENV": "production"})
+    with pytest.raises(RuntimeError):
+        load_secret({"TRIAGE_ENV": "production", "TOKEN_SECRET": "short"})
+
+
+def test_dev_without_secret_gets_random_key_not_a_known_default():
+    a, b = load_secret({}), load_secret({})
+    assert a != b and a != b"local-dev-secret" and len(a) == 32

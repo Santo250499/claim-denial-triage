@@ -68,7 +68,7 @@ Endpoints: `GET /` (demo UI, public), `GET /health` (public), `POST /webhook/den
 - **Auditability:** each receive/triage/view/auth-failure is logged with who, when, action and record id, and no PHI.
   SQLite triggers make the audit table append-only, and the file log is opened in append mode.
 - **Secure AI use:** the provider is pluggable through env vars (`LLM_BASE_URL` can point at a BAA-covered or
-  self-hosted endpoint), temperature is 0, and any LLM failure falls back to the deterministic rules so the pipeline never
+  self-hosted endpoint), temperature is 0, and any LLM failure, including a reply with missing or malformed fields, falls back to the deterministic rules so the pipeline never
   breaks. A test proves the LLM prompt never contains raw PHI.
 - **Ops:** JSON logs (ready for SIEM), a non-root Docker user, and secrets only from the environment.
   *For production you'd add:* TLS, a secrets manager, encryption at rest, key rotation, and a human review before any appeal is sent.
@@ -77,15 +77,17 @@ Endpoints: `GET /` (demo UI, public), `GET /health` (public), `POST /webhook/den
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-pytest -v                                   # 15 tests
+pytest -v
 uvicorn app.main:app --port 8000            # rules mode; UI at http://127.0.0.1:8000
 python scripts/send_sample.py               # in another terminal
 # Optional LLM mode:
 export LLM_API_KEY=sk-... LLM_BASE_URL=https://api.openai.com/v1 LLM_MODEL=gpt-4o-mini
 # Docker:
-docker build -t denial-triage . && docker run -p 8000:8000 -e TRIAGE_API_KEYS=dev-key-123:demo-client denial-triage
+docker build -t denial-triage . && docker run -p 8000:8000 -e TRIAGE_ENV=production \
+  -e TOKEN_SECRET="$(openssl rand -hex 32)" -e TRIAGE_API_KEYS=dev-key-123:demo-client denial-triage
 ```
-Env vars: `TRIAGE_API_KEYS` (`key:client,...`), `TOKEN_SECRET`, `TRIAGE_DB_PATH`, `TRIAGE_AUDIT_LOG`,
+Env vars: `TRIAGE_API_KEYS` (`key:client,...`), `TOKEN_SECRET` (masking key, 16+ chars; required when
+`TRIAGE_ENV=production`, otherwise a random per-process key is used with a warning), `TRIAGE_ENV`, `TRIAGE_DB_PATH`, `TRIAGE_AUDIT_LOG`,
 `TRIAGE_CORS_ORIGINS` (comma-separated browser origins allowed to call the API; empty = CORS off), `LLM_*`.
 
 See `docs/demo-output.txt` and `docs/test-output.txt` for a recorded run.

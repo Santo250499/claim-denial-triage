@@ -12,5 +12,7 @@ services:
         sync: false
       - key: TOKEN_SECRET
         generateValue: true
+      - key: TRIAGE_ENV
+        value: production
       - key: TRIAGE_CORS_ORIGINS
         value: https://santo250499.github.io
